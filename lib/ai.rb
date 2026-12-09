@@ -7,7 +7,7 @@
 # Používají: update_catalog.rb (kategorizace účtů) i classify_instances.rb (zaměření instancí).
 #
 # Konfigurace přes ENV:
-#   ANTHROPIC_API_KEY (povinné pro volání), AI_MODEL (default sonnet-4-5)
+#   ANTHROPIC_API_KEY (povinné pro volání), AI_MODEL (default sonnet-5-5)
 #
 #   require_relative "lib/ai"
 #   ai = AI.new(logger: method(:log))
@@ -21,6 +21,7 @@ require_relative "mastodon_api"
 class AI
   ANTHROPIC_URL     = "https://api.anthropic.com/v1/messages"
   ANTHROPIC_VERSION = "2023-06-01"
+  DEFAULT_MODEL     = "claude-sonnet-5-5"
   MAX_TOKENS        = 400
 
   # Platné PoC rodiny (výstup modelu).
@@ -51,8 +52,8 @@ class AI
 
   # Statický system prompt — drží se nad minimem pro prompt caching (2 042 tokenů
   # měřeno přes /v1/messages/count_tokens 2. 8. 2026). Minimum je závislé na
-  # modelu: 1 024 tokenů u Sonnetu 4.5/5, ale 4 096 u Haiku 4.5 — přechod na
-  # menší model by caching tiše vypnul. Obsahuje definice rodin a few-shot
+  # modelu: 512 tokenů u Sonnetu 5.5, 1 024 u Sonnetu 4.6, 4 096 u Haiku 4.5 —
+  # přechod na Haiku 4.5 by caching tiše vypnul. Obsahuje definice rodin a few-shot
   # příklady (zlepšují trefování sport/local/nature).
   SYSTEM_PROMPT = <<~SYS
     Jsi klasifikátor profilů pro katalog českých a slovenských uživatelů sítě Mastodon.
@@ -169,7 +170,7 @@ class AI
 
   def initialize(logger: nil, model: nil, api_key: nil)
     @log = logger || ->(_m) {}
-    @model = model || ENV["AI_MODEL"] || "claude-sonnet-4-5-20250929"
+    @model = model || ENV["AI_MODEL"] || DEFAULT_MODEL
     @api_key = api_key || ENV["ANTHROPIC_API_KEY"]
   end
 
@@ -218,17 +219,39 @@ class AI
   # odlišit od rozbitého JSONu, jinak vypadá plný strop jako chyba modelu.
   # system: volitelný vlastní system prompt (default = SYSTEM_PROMPT pro účty);
   # předej statický řetězec >1024 tokenů, ať funguje prompt caching.
+  # Tělo požadavku. Sonnet 5.5 odmítá thinking "disabled" (400); přemýšlení se
+  # vypíná přes "between_tools", které ale zná jen Sonnet 5.5 — jiný model
+  # (AI_MODEL) ho nedostane. Bez vypnutí by přemýšlení ukusovalo ze stropu
+  # MAX_TOKENS a JSON by se usekl.
+  def request_body(prompt, system: SYSTEM_PROMPT)
+    body = {
+      model: @model, max_tokens: MAX_TOKENS,
+      system: [{ type: "text", text: system, cache_control: { type: "ephemeral" } }],
+      messages: [{ role: "user", content: prompt }],
+    }
+    body[:thinking] = { type: "between_tools" } if @model.start_with?("claude-sonnet-5-5")
+    body
+  end
+
+  # Výsledek z odpovědi 200. Text se bere z bloku typu "text" — nové modely
+  # můžou před něj dát blok přemýšlení, content[0] pak text není.
+  def result_from(j)
+    text_block = (j["content"] || []).find { |b| b["type"] == "text" }
+    { text: text_block ? text_block["text"].to_s : "",
+      stop_reason: j["stop_reason"],
+      prompt_tokens: j.dig("usage", "input_tokens"),
+      response_tokens: j.dig("usage", "output_tokens"),
+      cache_creation_tokens: j.dig("usage", "cache_creation_input_tokens"),
+      cache_read_tokens: j.dig("usage", "cache_read_input_tokens") }
+  end
+
   def call(prompt, attempt: 1, system: SYSTEM_PROMPT)
     uri = URI(ANTHROPIC_URL)
     req = Net::HTTP::Post.new(uri)
     req["x-api-key"] = @api_key
     req["anthropic-version"] = ANTHROPIC_VERSION
     req["content-type"] = "application/json"
-    req.body = JSON.generate(
-      model: @model, max_tokens: MAX_TOKENS,
-      system: [{ type: "text", text: system, cache_control: { type: "ephemeral" } }],
-      messages: [{ role: "user", content: prompt }],
-    )
+    req.body = JSON.generate(request_body(prompt, system: system))
     http = Net::HTTP.new(uri.host, uri.port)
     http.use_ssl = true
     http.open_timeout = 15
@@ -236,13 +259,7 @@ class AI
     resp = http.request(req)
     code = resp.code.to_i
     if code == 200
-      j = JSON.parse(resp.body)
-      { text: j.dig("content", 0, "text").to_s,
-        stop_reason: j["stop_reason"],
-        prompt_tokens: j.dig("usage", "input_tokens"),
-        response_tokens: j.dig("usage", "output_tokens"),
-        cache_creation_tokens: j.dig("usage", "cache_creation_input_tokens"),
-        cache_read_tokens: j.dig("usage", "cache_read_input_tokens") }
+      result_from(JSON.parse(resp.body))
     elsif [429, 500, 502, 503, 529].include?(code) && attempt <= 3
       sleep(2**attempt)
       call(prompt, attempt: attempt + 1, system: system)

@@ -125,6 +125,7 @@ end
 # ne ladit prompt) — tak ať je to v logu vidět.
 def ai_failure_reason(res)
   return "odpověď useknuta (max_tokens=#{AI::MAX_TOKENS})" if res[:stop_reason] == "max_tokens"
+  return "odmítnuto modelem (refusal)" if res[:stop_reason] == "refusal"
 
   "parse_error"
 end

@@ -73,6 +73,13 @@ class TestCatalogHelpers < Minitest::Test
     assert_equal "2026-07-01", franta["last_status_at"]
   end
 
+  # Sonnet 5.5 umí odmítnout (stop_reason "refusal", bez textu). V logu to nesmí
+  # vypadat jako rozbitý JSON — řeší se jinak (prompt, ne parser).
+  def test_refusal_is_reported_as_refusal_not_parse_error
+    assert_match(/odmítnuto/, ai_failure_reason(stop_reason: "refusal"))
+    assert_equal "parse_error", ai_failure_reason(stop_reason: "end_turn")
+  end
+
   def test_dedup_prefers_the_earlier_record_on_a_tie
     out = dedup_by_id([
                         rec("a@x.cz", last_status_at: "2026-07-01", family: "prvni"),

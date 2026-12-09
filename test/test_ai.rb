@@ -84,4 +84,44 @@ class TestAI < Minitest::Test
     assert_nil @ai.parse_json("bez jsonu")
     assert_nil @ai.parse_json("{rozbity json")
   end
+
+  # --- Volání API ---
+  # Sonnet 4.5 byl 30. 11. 2026 vypnut: každé volání vracelo 404 a nové účty
+  # se týden tiše nezařazovaly (44 chyb v běhu 7. 12.).
+
+  def test_default_model_is_a_live_one
+    saved = ENV.delete("AI_MODEL")
+    assert_equal "claude-sonnet-5-5", AI.new.model
+  ensure
+    ENV["AI_MODEL"] = saved if saved
+  end
+
+  # Sonnet 5.5 odmítá thinking "disabled" (400). Bez vypnutí by přemýšlení
+  # ukusovalo ze společného stropu MAX_TOKENS a JSON by se usekl.
+  def test_request_turns_thinking_off_the_way_sonnet_5_5_accepts
+    body = AI.new(model: "claude-sonnet-5-5").request_body("p", system: "s")
+    assert_equal({ type: "between_tools" }, body[:thinking])
+    assert_equal AI::MAX_TOKENS, body[:max_tokens]
+    assert_equal({ type: "ephemeral" }, body[:system][0][:cache_control])
+    refute body.key?(:temperature)
+  end
+
+  # between_tools zná jen Sonnet 5.5 — jiný model přes AI_MODEL by dostal 400.
+  def test_other_models_get_no_between_tools
+    body = AI.new(model: "claude-sonnet-4-6").request_body("p", system: "s")
+    refute body.key?(:thinking)
+  end
+
+  # Nové modely můžou před text dát blok přemýšlení; content[0] pak není text.
+  def test_result_reads_the_text_block_not_the_first_block
+    j = { "content" => [{ "type" => "thinking", "thinking" => "" },
+                        { "type" => "text", "text" => '{"family":"tech"}' }],
+          "stop_reason" => "end_turn",
+          "usage" => { "input_tokens" => 10, "output_tokens" => 5,
+                       "cache_creation_input_tokens" => 0, "cache_read_input_tokens" => 7 } }
+    res = @ai.result_from(j)
+    assert_equal '{"family":"tech"}', res[:text]
+    assert_equal "end_turn", res[:stop_reason]
+    assert_equal 7, res[:cache_read_tokens]
+  end
 end
